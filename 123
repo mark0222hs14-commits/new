@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<title>Hybrid Images (Oliva & Torralba) – WebGL</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui,Segoe UI,Arial}
+  #ui{position:fixed;top:10px;left:10px;background:#000a;border:1px solid #333;border-radius:10px;padding:12px;backdrop-filter: blur(6px)}
+  #ui input[type="range"]{width:220px}
+  #ui .row{margin:6px 0}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{max-width:98vw;max-height:92vh;border-radius:10px;box-shadow:0 10px 30px #0008}
+  small{opacity:.7}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div class="row"><b>Image A (Low-pass):</b> <input id="fileA" type="file" accept="image/*"></div>
+  <div class="row"><b>Image B (High-pass):</b> <input id="fileB" type="file" accept="image/*"></div>
+  <hr/>
+  <div class="row">Blur σ (A): <input id="sigmaA" type="range" min="0.5" max="8" step="0.1" value="4"><span id="v_sigmaA"></span></div>
+  <div class="row">Kernel Half (A): <input id="halfA" type="range" min="3" max="20" step="1" value="10"><span id="v_halfA"></span></div>
+  <div class="row">Iterations (A): <input id="iterA" type="range" min="1" max="6" step="1" value="3"><span id="v_iterA"></span></div>
+  <hr/>
+  <div class="row">Blur σ (B): <input id="sigmaB" type="range" min="0.5" max="8" step="0.1" value="2.5"><span id="v_sigmaB"></span></div>
+  <div class="row">Kernel Half (B): <input id="halfB" type="range" min="3" max="20" step="1" value="8"><span id="v_halfB"></span></div>
+  <div class="row">Iterations (B): <input id="iterB" type="range" min="1" max="4" step="1" value="2"><span id="v_iterB"></span></div>
+  <div class="row">High Gain: <input id="gain" type="range" min="0" max="3" step="0.05" value="1.2"><span id="v_gain"></span></div>
+  <div class="row">High Weight: <input id="weight" type="range" min="0" max="2" step="0.05" value="1.0"><span id="v_weight"></span></div>
+  <hr/>
+  <div class="row">Contrast: <input id="contrast" type="range" min="0.5" max="2.0" step="0.01" value="1.0"><span id="v_contrast"></span></div>
+  <div class="row">Gamma: <input id="gamma" type="range" min="1.0" max="3.0" step="0.05" value="2.2"><span id="v_gamma"></span></div>
+  <div class="row"><button id="save">下載結果</button> <small>（PNG）</small></div>
+  <div class="row"><small>開兩張相同尺寸的圖效果最好；不同尺寸會自動以 A 的尺寸做縮放。</small></div>
+</div>
+<div id="wrap"><canvas id="c"></canvas></div>
+
+<script type="module">
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160/build/three.module.js";
+
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true, preserveDrawingBuffer:true});
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.setSize(window.innerWidth, window.innerHeight);
+
+let width = 1024, height = 1024;
+
+// ---------- Fullscreen quad ----------
+const scene = new THREE.Scene();
+const cam   = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+const geo   = new THREE.PlaneGeometry(2,2);
+
+// ---------- Shaders ----------
+const vert = /* glsl */`
+varying vec2 vUv;
+void main(){
+  vUv = uv;
+  gl_Position = vec4(position.xy,0.,1.);
+}
+`;
+
+const fragGaussian = /* glsl */`
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uTexel;
+uniform float uSigma;
+uniform int uHalfKernel;
+uniform vec2 uDir; // (1,0)=H, (0,1)=V
+
+float g(float x, float s){ return exp(-0.5 * (x*x) / (s*s)); }
+
+void main(){
+  vec3 sum = vec3(0.0);
+  float wsum = 0.0;
+  for(int i=-64;i<=64;i++){
+    if(i < -uHalfKernel || i > uHalfKernel) continue;
+    float fi = float(i);
+    float w  = g(fi, uSigma);
+    vec2 off = uDir * fi * uTexel;
+    sum  += texture2D(uTex, vUv + off).rgb * w;
+    wsum += w;
+  }
+  gl_FragColor = vec4(sum / max(wsum, 1e-6), 1.0);
+}
+`;
+
+const fragHighpass = /* glsl */`
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uSrc;   // B
+uniform sampler2D uBlur;  // blur(B)
+uniform float uGain;
+uniform float uCenter;    // usually 0.5, can be 0.0
+void main(){
+  vec3 b  = texture2D(uSrc,  vUv).rgb;
+  vec3 lb = texture2D(uBlur, vUv).rgb;
+  vec3 hi = (b - lb) * uGain + vec3(uCenter);
+  gl_FragColor = vec4(hi,1.0);
+}
+`;
+
+const fragCombine = /* glsl */`
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uLow;    // low(A)
+uniform sampler2D uHigh;   // high(B) with center baked
+uniform float uHighCenter; // subtract if centered at 0.5
+uniform float uHighWeight;
+uniform float uContrast;
+uniform float uGamma;
+
+void main(){
+  vec3 low  = texture2D(uLow,  vUv).rgb;
+  vec3 high = texture2D(uHigh, vUv).rgb - vec3(uHighCenter);
+  vec3 col  = low + uHighWeight * high;
+  col = (col - 0.5) * uContrast + 0.5;   // contrast
+  col = pow(clamp(col,0.0,1.0), vec3(1.0/uGamma)); // gamma
+  gl_FragColor = vec4(col,1.0);
+}
+`;
+
+// ---------- Materials ----------
+const matGaussian = new THREE.ShaderMaterial({
+  vertexShader: vert, fragmentShader: fragGaussian,
+  uniforms: {
+    uTex: {value: null},
+    uTexel: {value: new THREE.Vector2(1/width,1/height)},
+    uSigma: {value: 4.0},
+    uHalfKernel: {value: 10},
+    uDir: {value: new THREE.Vector2(1,0)}
+  }
+});
+const matHighpass = new THREE.ShaderMaterial({
+  vertexShader: vert, fragmentShader: fragHighpass,
+  uniforms: {
+    uSrc: {value:null},
+    uBlur:{value:null},
+    uGain:{value:1.2},
+    uCenter:{value:0.5}
+  }
+});
+const matCombine = new THREE.ShaderMaterial({
+  vertexShader: vert, fragmentShader: fragCombine,
+  uniforms: {
+    uLow:{value:null},
+    uHigh:{value:null},
+    uHighCenter:{value:0.5},
+    uHighWeight:{value:1.0},
+    uContrast:{value:1.0},
+    uGamma:{value:2.2}
+  }
+});
+
+const quad = new THREE.Mesh(geo, matGaussian);
+scene.add(quad);
+
+// ---------- FBO helpers ----------
+function makeRT(w,h){
+  return new THREE.WebGLRenderTarget(w,h,{
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    type: THREE.UnsignedByteType,
+    colorSpace: THREE.SRGBColorSpace,
+    depthBuffer:false,
+    stencilBuffer:false
+  });
+}
+
+let rt1 = makeRT(width,height);
+let rt2 = makeRT(width,height);
+let rt3 = makeRT(width,height);
+let rt4 = makeRT(width,height);
+
+// ---------- Loading ----------
+let texA=null, texB=null;
+const loader = new THREE.TextureLoader();
+
+function fromFile(input, cb){
+  const f = input.files[0]; if(!f) return;
+  const url = URL.createObjectURL(f);
+  loader.load(url, (t)=>{
+    t.colorSpace = THREE.SRGBColorSpace;
+    cb(t);
+  });
+}
+
+document.getElementById('fileA').addEventListener('change', e=>{
+  fromFile(e.target, t=>{ texA=t; resizeTo(t.image.width,t.image.height); renderOnce(); });
+});
+document.getElementById('fileB').addEventListener('change', e=>{
+  fromFile(e.target, t=>{ texB=t; renderOnce(); });
+});
+
+// ---------- Resize render targets to image A ----------
+function resizeTo(w,h){
+  width=w; height=h;
+  renderer.setSize(Math.min(w,window.innerWidth), Math.min(h,window.innerHeight));
+  [rt1,rt2,rt3,rt4].forEach(rt=>rt.dispose());
+  rt1=makeRT(w,h); rt2=makeRT(w,h); rt3=makeRT(w,h); rt4=makeRT(w,h);
+  matGaussian.uniforms.uTexel.value.set(1/w,1/h);
+}
+
+// ---------- Blur pass (ping-pong) ----------
+function gaussianBlurPass(srcTex, sigma, halfKernel, iterations){
+  let readTex = srcTex;
+  matGaussian.uniforms.uSigma.value = sigma;
+  matGaussian.uniforms.uHalfKernel.value = halfKernel;
+
+  for(let i=0;i<iterations;i++){
+    // H
+    quad.material = matGaussian;
+    matGaussian.uniforms.uTex.value = readTex;
+    matGaussian.uniforms.uDir.value.set(1,0);
+    renderer.setRenderTarget(rt1);
+    renderer.render(scene,cam);
+
+    // V
+    matGaussian.uniforms.uTex.value = rt1.texture;
+    matGaussian.uniforms.uDir.value.set(0,1);
+    renderer.setRenderTarget(rt2);
+    renderer.render(scene,cam);
+
+    readTex = rt2.texture; // next iteration will read from rt2
+  }
+  renderer.setRenderTarget(null);
+  return readTex;
+}
+
+// ---------- Highpass ----------
+function highpass(srcTex, sigma, halfKernel, iterations, gain, center){
+  const blurTex = gaussianBlurPass(srcTex, sigma, halfKernel, iterations);
+  quad.material = matHighpass;
+  matHighpass.uniforms.uSrc.value = srcTex;
+  matHighpass.uniforms.uBlur.value = blurTex;
+  matHighpass.uniforms.uGain.value = gain;
+  matHighpass.uniforms.uCenter.value = center;
+  renderer.setRenderTarget(rt3);
+  renderer.render(scene,cam);
+  renderer.setRenderTarget(null);
+  return rt3.texture;
+}
+
+// ---------- Combine ----------
+function combine(lowTex, highTex, highCenter, weight, contrast, gamma){
+  quad.material = matCombine;
+  matCombine.uniforms.uLow.value = lowTex;
+  matCombine.uniforms.uHigh.value = highTex;
+  matCombine.uniforms.uHighCenter.value = highCenter;
+  matCombine.uniforms.uHighWeight.value = weight;
+  matCombine.uniforms.uContrast.value = contrast;
+  matCombine.uniforms.uGamma.value = gamma;
+
+  renderer.setRenderTarget(rt4);
+  renderer.render(scene,cam);
+  renderer.setRenderTarget(null);
+
+  // 顯示到畫面
+  quad.material = new THREE.MeshBasicMaterial({map: rt4.texture});
+  renderer.render(scene,cam);
+}
+
+function renderOnce(){
+  if(!texA || !texB) return;
+
+  const sigmaA = +els.sigmaA.value;
+  const halfA  = +els.halfA.value|0;
+  const iterA  = +els.iterA.value|0;
+
+  const sigmaB = +els.sigmaB.value;
+  const halfB  = +els.halfB.value|0;
+  const iterB  = +els.iterB.value|0;
+
+  const gain   = +els.gain.value;
+  const weight = +els.weight.value;
+
+  const contrast = +els.contrast.value;
+  const gamma    = +els.gamma.value;
+
+  // 低頻(A)
+  const lowTex = gaussianBlurPass(texA, sigmaA, halfA, iterA);
+  // 高頻(B)
+  const highTex = highpass(texB, sigmaB, halfB, iterB, gain, 0.5);
+  // 組合
+  combine(lowTex, highTex, 0.5, weight, contrast, gamma);
+}
+
+// ---------- UI bindings ----------
+const els = {
+  sigmaA: document.getElementById('sigmaA'),
+  halfA:  document.getElementById('halfA'),
+  iterA:  document.getElementById('iterA'),
+  sigmaB: document.getElementById('sigmaB'),
+  halfB:  document.getElementById('halfB'),
+  iterB:  document.getElementById('iterB'),
+  gain:   document.getElementById('gain'),
+  weight: document.getElementById('weight'),
+  contrast: document.getElementById('contrast'),
+  gamma: document.getElementById('gamma')
+};
+function bindValue(id,label){
+  const el=document.getElementById(id), lab=document.getElementById('v_'+id);
+  const upd=()=>{ lab.textContent=' '+el.value; renderOnce(); };
+  el.addEventListener('input',upd); upd();
+}
+['sigmaA','halfA','iterA','sigmaB','halfB','iterB','gain','weight','contrast','gamma'].forEach(id=>bindValue(id,id));
+
+// 下載結果
+document.getElementById('save').onclick = ()=>{
+  const a=document.createElement('a');
+  a.download='hybrid.png';
+  a.href = renderer.domElement.toDataURL('image/png');
+  a.click();
+};
+
+// 預設尺寸（若未載圖）
+resizeTo(1024,1024);
+renderer.render(scene,cam);
+</script>
+</body>
+</html>
